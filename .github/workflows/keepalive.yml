@@ -1,0 +1,42 @@
+# Keeps the scheduled probe alive.
+#
+# GitHub automatically disables scheduled workflows in a repository that has
+# seen no activity for 60 days. This repo is meant to sit untouched forever,
+# which walks straight into that rule — and a monitor that silently switches
+# itself off is the exact failure this whole setup exists to prevent.
+#
+# So: push one empty commit a month. That is repository activity, and it
+# re-arms the 60-day clock for every scheduled workflow here, including this
+# one. Commits pushed with GITHUB_TOKEN deliberately do not trigger further
+# workflow runs, so this cannot loop.
+#
+# If GitHub ever does disable the probe anyway, it emails the repo owner with
+# a link to re-enable it; see the README.
+
+name: Keepalive
+
+on:
+  schedule:
+    # 06:00 UTC on the 1st of each month — comfortably inside the 60-day
+    # window even if a run is throttled or skipped.
+    - cron: "0 6 1 * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Push an empty commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive (re-arm scheduled workflows)"
+          git push

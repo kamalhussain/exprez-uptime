@@ -1,0 +1,107 @@
+# Outside-in uptime probe for exprez.com.
+#
+# This repository is public on purpose: public repos get unlimited free
+# Actions minutes, so a 10-minute schedule costs nothing. That is only safe
+# because the probe holds NO secrets and reads NO private data — it makes
+# unauthenticated GET requests against pages any visitor can already load.
+# Never add a secret to this repository; if a check ever needs credentials,
+# it belongs somewhere else.
+#
+# A probe that runs on the monitored machine dies with it, and silence then
+# looks exactly like health. This runs on GitHub's infrastructure instead, so
+# it survives the host it watches. A failed run triggers GitHub's own failure
+# notification to the repo owner — a path that does not depend on the site's
+# mail stack.
+
+name: Uptime probe
+
+on:
+  schedule:
+    # Every 10 minutes. GitHub throttles scheduled runs under load, so treat
+    # the cadence as best-effort rather than guaranteed.
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe public endpoints
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          BASE="https://www.exprez.com"
+          HOST="www.exprez.com"
+          FAILURES=""
+
+          # One transient blip (a deploy restarting the app, a dropped packet)
+          # must not raise an alarm. Only a failure that survives two attempts
+          # 30s apart is treated as real.
+          probe() {
+            local path="$1" expect="$2" attempt code
+            for attempt in 1 2; do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" \
+                       --max-time 20 "${BASE}${path}" || echo "000")
+              if [ "$code" = "$expect" ]; then
+                echo "  ok: ${path} -> ${code}"
+                return 0
+              fi
+              echo "  attempt ${attempt}: ${path} -> ${code} (want ${expect})"
+              [ "$attempt" = "1" ] && sleep 30
+            done
+            FAILURES="${FAILURES}\n  - ${path} returned ${code}, expected ${expect}"
+            return 1
+          }
+
+          echo "Probing ${BASE} ..."
+          probe "/api/health" "200" || true
+          probe "/" "200" || true
+          probe "/login" "200" || true
+
+          # The health route reports its own view of the database, so a live
+          # app sitting on a dead DB still fails here (it answers 503 with
+          # {"status":"unhealthy"}).
+          #
+          # The surrounding quotes in the match are load-bearing: the string
+          # `healthy` is a substring of `unhealthy`, but `"healthy"` is not a
+          # substring of `"unhealthy"`. Do not strip them.
+          BODY=$(curl -sS --max-time 20 "${BASE}/api/health" || echo "")
+          echo "health body: ${BODY}"
+          case "$BODY" in
+            *'"healthy"'*) echo "  ok: health body reports healthy" ;;
+            *) FAILURES="${FAILURES}\n  - /api/health did not report healthy: ${BODY}" ;;
+          esac
+
+          # Certificate expiry, as a backstop for automated renewal failing
+          # quietly on the server. A cert problem is slow-moving — days of
+          # warning — so a transient read failure is only a warning here. A
+          # genuinely expiring cert is what raises the alarm.
+          CERT_END=$(echo | openssl s_client -servername "$HOST" -connect "${HOST}:443" 2>/dev/null \
+                       | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+          if [ -z "$CERT_END" ]; then
+            echo "::warning title=Certificate check skipped::could not read the TLS certificate for ${HOST}"
+          else
+            CERT_EPOCH=$(date -u -d "$CERT_END" +%s 2>/dev/null || echo 0)
+            if [ "$CERT_EPOCH" = "0" ]; then
+              echo "::warning title=Certificate check skipped::could not parse expiry '${CERT_END}'"
+            else
+              DAYS_LEFT=$(( (CERT_EPOCH - $(date -u +%s)) / 86400 ))
+              echo "  cert expires ${CERT_END} (${DAYS_LEFT} days left)"
+              if [ "$DAYS_LEFT" -lt 14 ]; then
+                FAILURES="${FAILURES}\n  - TLS certificate expires in ${DAYS_LEFT} days (${CERT_END})"
+              fi
+            fi
+          fi
+
+          if [ -n "$FAILURES" ]; then
+            echo "::error title=exprez.com uptime probe failed::exprez.com is not responding correctly"
+            printf "FAILED:%b\n" "$FAILURES"
+            exit 1
+          fi
+
+          echo "All probes passed."
